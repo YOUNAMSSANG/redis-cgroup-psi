@@ -1527,7 +1527,6 @@ void updatePeakMemory(void) {
     }
 }
 
-/* Called from serverCron and cronUpdateMemoryStats to update cached memory metrics. */
 /* === [Feature 1: Container cgroup Auto-Limit, Dynamic Tracking & Warning] === */
 static unsigned long long parseCgroupLimitFile(const char *path) {
     FILE *fp = fopen(path, "r");
@@ -1549,11 +1548,7 @@ static unsigned long long parseCgroupLimitFile(const char *path) {
 unsigned long long readCgroupMemoryLimit(void) {
     unsigned long long limit = 0;
 
-    /* 1순위: 테스트/시연용 가상 파일 (/tmp/redis_cgroup_memory.max) */
-    limit = parseCgroupLimitFile("/tmp/redis_cgroup_memory.max");
-    if (limit > 0) return limit;
-
-    /* 2순위: /proc/self/cgroup 을 읽어 현재 프로세스의 실제 cgroup 경로 추적 */
+    /* 1순위: /proc/self/cgroup 을 읽어 현재 프로세스의 실제 cgroup 경로 추적 */
     FILE *cg = fopen("/proc/self/cgroup", "r");
     if (cg) {
         char line[512];
@@ -1577,7 +1572,7 @@ unsigned long long readCgroupMemoryLimit(void) {
         fclose(cg);
     }
 
-    /* 3순위: 컨테이너 루트 cgroup v2 / v1 기본 경로 */
+    /* 2순위: 컨테이너 루트 cgroup v2 / v1 기본 경로 */
     limit = parseCgroupLimitFile("/sys/fs/cgroup/memory.max");
     if (limit > 0) return limit;
     limit = parseCgroupLimitFile("/sys/fs/cgroup/memory/memory.limit_in_bytes");
@@ -1634,6 +1629,7 @@ void updateCgroupLimitAndCheckWarning(int is_startup) {
     }
 }
 
+/* Called from serverCron and cronUpdateMemoryStats to update cached memory metrics. */
 void cronUpdateMemoryStats(void) {
     updatePeakMemory();
 
