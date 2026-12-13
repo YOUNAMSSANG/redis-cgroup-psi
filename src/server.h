@@ -2667,6 +2667,20 @@ struct redisServer {
     int maxmemory_policy;           /* Policy for key eviction */
     int maxmemory_samples;          /* Precision of random sampling */
     int maxmemory_eviction_tenacity;/* Aggressiveness of eviction processing */
+    /* PSI memory pressure handling (psi.c) */
+    int psi_evict_on_pressure;      /* psi-memory-evict-on-pressure config */
+    int psi_memory_threshold;       /* psi-memory-threshold: some avg10 percent */
+    int psi_memory_shrink_percent;  /* psi-memory-shrink-percent: of the dataset */
+    int psi_available;              /* 1 if /proc/pressure/memory can be read */
+    double psi_some_avg10;          /* Last "some avg10" reading (percent) */
+    double psi_full_avg10;          /* Last "full avg10" reading (percent) */
+    int psi_pressure_active;        /* 1 during a memory pressure episode */
+    int psi_action;                 /* psiAction taken for the current episode */
+    unsigned long long psi_eviction_limit; /* Lowered eviction limit, 0 if none */
+    long long psi_pressure_count;   /* Number of pressure episodes so far */
+    int psi_policy_auto_set;        /* 1 if PSI switched the policy to allkeys-lru */
+    int psi_policy_user_set;        /* 1 if the user set maxmemory-policy */
+    int psi_maxmemory_user_set;     /* 1 if the user set maxmemory */
     int lfu_log_factor;             /* LFU logarithmic counter factor. */
     int lfu_decay_time;             /* LFU counter decay factor. */
     long long proto_max_bulk_len;   /* Protocol bulk length maximum size. */
@@ -4469,6 +4483,7 @@ typedef enum {
 } configType;
 
 void loadServerConfig(char *filename, char config_from_stdin, char *options, configSource source);
+int configIsSetByUser(const char *name);
 void appendServerSaveParams(time_t seconds, int changes);
 void resetServerSaveParams(void);
 struct rewriteConfigState; /* Forward declaration to export API. */

@@ -13,6 +13,7 @@
  */
 
 #include "server.h"
+#include "psi.h"
 #include "monotonic.h"
 #include "cluster.h"
 #include "cluster_slot_stats.h"
@@ -1778,6 +1779,9 @@ int serverCron(struct aeEventLoop *eventLoop, long long id, void *clientData) {
 
     cronUpdateMemoryStats();
 
+    /* Read system memory pressure (PSI) and evict early if needed. */
+    run_with_period(1000) psiCron();
+
     /* We received a SIGTERM or SIGINT, shutting down here in a safe way, as it is
      * not ok doing so inside the signal handler. */
     if (shouldShutdownAsap() && !isShutdownInitiated()) {
@@ -3425,6 +3429,7 @@ void initServer(void) {
         server.maxmemory = 3072LL*(1024*1024); /* 3 GB */
         server.maxmemory_policy = MAXMEMORY_NO_EVICTION;
     }
+    psiInit();
     moduleUpdateMaxmemorySnapshot();
 
     luaEnvInit();
@@ -5056,8 +5061,13 @@ int processCommand(client *c) {
      * the event loop since there is a busy Lua script running in timeout
      * condition, to avoid mixing the propagation of scripts with the
      * propagation of DELs due to eviction. */
-    if (server.maxmemory && !isInsideYieldingLongCommand()) {
+    if ((server.maxmemory || psiGetEvictionLimit()) && !isInsideYieldingLongCommand()) {
         int out_of_memory = (performEvictions() == EVICT_FAIL);
+
+        /* The PSI limit only makes Redis evict earlier: if eviction could not
+         * reach it, reject writes only when the real maxmemory is exceeded. */
+        if (out_of_memory && psiGetEvictionLimit() && !overMaxmemoryAfterAlloc(0))
+            out_of_memory = 0;
 
         /* performEvictions may evict keys, so we need flush pending tracking
          * invalidation keys. If we don't do this, we may get an invalidation
@@ -7106,6 +7116,7 @@ sds genRedisInfoString(dict *section_dict, int all_sections, int everything) {
             server.maxmemory ? ((double)zmalloc_used_memory() / (double)server.maxmemory * 100.0) : 0.0,
             server.maxmemory_warn_active ? "WARNING_NEAR_LIMIT" : "NORMAL",
             server.maxmemory_warn_count);
+        info = psiGenInfoString(info);
         freeMemoryOverheadData(mh);
     }
 
