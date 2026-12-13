@@ -2658,6 +2658,7 @@ struct redisServer {
     /* === [Feature 1: Container cgroup Auto-Limit & Warning] === */
     unsigned long long cgroup_memory_limit;     /* Detected container/cgroup memory limit */
     int cgroup_auto_maxmemory;                  /* 1 if maxmemory was auto-set from cgroup */
+    int cgroup_policy_auto_set;                 /* 1 if the policy was auto-set to allkeys-lru from cgroup */
     int cgroup_limit_ratio;                     /* Ratio (%) of cgroup limit for maxmemory */
     long long cgroup_limit_change_count;        /* Number of dynamic cgroup limit changes */
     int maxmemory_warn_threshold_perc;          /* Warning threshold (%) of maxmemory */

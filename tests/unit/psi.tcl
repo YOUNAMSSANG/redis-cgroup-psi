@@ -64,6 +64,11 @@ start_server {tags {"psi"}} {
             r config set psi-memory-evict-on-pressure yes
         }
     } else {
+        test {CONFIG SET yes is rejected when PSI is not available, even if already yes} {
+            catch {r config set psi-memory-evict-on-pressure yes} err
+            assert_match {*PSI is not available*} $err
+        }
+
         test {Enabling PSI eviction fails when PSI is not available} {
             assert_equal unavailable [s psi_eviction_action]
             r config set psi-memory-evict-on-pressure no
@@ -109,6 +114,46 @@ start_server {tags {"psi external:skip"}} {
             r config rewrite
             restart_server 0 true false
             assert_equal noeviction [psi_policy]
+        }
+    }
+}
+
+start_server {tags {"psi"}} {
+    if {[s psi_available] == 1} {
+        test {CONFIG SET of the policy PSI chose makes it the user's} {
+            assert_equal allkeys-lru [psi_policy]
+            r config set maxmemory-policy allkeys-lru
+            r config set psi-memory-evict-on-pressure no
+            assert_equal allkeys-lru [psi_policy]
+            r config set psi-memory-evict-on-pressure yes
+        }
+    }
+}
+
+start_server {tags {"psi external:skip"}} {
+    if {[s psi_available] == 1} {
+        test {CONFIG REWRITE keeps maxmemory 0 set by the user} {
+            r config set maxmemory 100mb
+            r config set psi-memory-evict-on-pressure no
+            r config set psi-memory-evict-on-pressure yes
+            assert_equal noeviction [psi_policy]
+            r config set maxmemory 0
+            r config rewrite
+            restart_server 0 true false
+            assert_equal 0 [lindex [r config get maxmemory] 1]
+            assert_equal noeviction [psi_policy]
+        }
+    }
+}
+
+start_server {tags {"psi external:skip"}} {
+    if {[s psi_available] == 1} {
+        test {CONFIG REWRITE keeps the policy PSI chose once maxmemory is the user's} {
+            assert_equal allkeys-lru [psi_policy]
+            r config set maxmemory 100mb
+            r config rewrite
+            restart_server 0 true false
+            assert_equal allkeys-lru [psi_policy]
         }
     }
 }
