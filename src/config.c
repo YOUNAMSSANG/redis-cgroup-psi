@@ -3063,6 +3063,13 @@ static sds numericConfigGet(standardConfig *config) {
 }
 
 static void numericConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
+    if (config->data.numeric.numeric_type == NUMERIC_TYPE_ULONG_LONG &&
+        config->data.numeric.config.ull == &server.maxmemory &&
+        server.cgroup_auto_maxmemory && !state->force_write) {
+        rewriteConfigMarkAsProcessed(state, name);
+        return;
+    }
+
     long long value = 0;
 
     GET_NUMERIC_TYPE(value)
@@ -3459,6 +3466,7 @@ static int updateMaxmemory(const char **err) {
     UNUSED(err);
     moduleUpdateMaxmemorySnapshot();
     psiNoteMaxmemorySet();
+    server.cgroup_auto_maxmemory = 0;
     if (server.maxmemory) {
         size_t used = zmalloc_used_memory()-freeMemoryGetNotCountedMemory();
         if (server.maxmemory < used) {
