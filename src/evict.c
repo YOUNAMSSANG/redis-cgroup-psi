@@ -16,6 +16,7 @@
 #include "script.h"
 #include "cluster.h"
 #include "cluster_asm.h"
+#include "psi.h"
 #include <math.h>
 
 /* ----------------------------------------------------------------------------
@@ -368,8 +369,8 @@ size_t freeMemoryGetNotCountedMemory(void) {
     return overhead;
 }
 
-/* Get the memory status from the point of view of the maxmemory directive:
- * if the memory used is under the maxmemory setting then C_OK is returned.
+/* Get the memory status against 'limit' (maxmemory, or the PSI eviction limit):
+ * if the memory used is under the limit then C_OK is returned.
  * Otherwise, if we are over the memory limit, the function returns
  * C_ERR.
  *
@@ -392,7 +393,8 @@ size_t freeMemoryGetNotCountedMemory(void) {
  *              limit.
  *              (Populated both for C_ERR and C_OK)
  */
-int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level) {
+static int getMemoryStateForLimit(unsigned long long limit, size_t *total,
+                                  size_t *logical, size_t *tofree, float *level) {
     size_t mem_reported, mem_used, mem_tofree;
 
     /* Check if we are over the memory usage limit. If we are not, no need
@@ -401,11 +403,11 @@ int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *lev
     if (total) *total = mem_reported;
 
     /* We may return ASAP if there is no need to compute the level. */
-    if (!server.maxmemory) {
+    if (!limit) {
         if (level) *level = 0;
         return C_OK;
     }
-    if (mem_reported <= server.maxmemory && !level) return C_OK;
+    if (mem_reported <= limit && !level) return C_OK;
 
     /* Remove the size of slaves output buffers and AOF buffer from the
      * count of used memory. */
@@ -414,20 +416,40 @@ int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *lev
     mem_used = (mem_used > overhead) ? mem_used-overhead : 0;
 
     /* Compute the ratio of memory usage. */
-    if (level) *level = (float)mem_used / (float)server.maxmemory;
+    if (level) *level = (float)mem_used / (float)limit;
 
-    if (mem_reported <= server.maxmemory) return C_OK;
+    if (mem_reported <= limit) return C_OK;
 
     /* Check if we are still over the memory limit. */
-    if (mem_used <= server.maxmemory) return C_OK;
+    if (mem_used <= limit) return C_OK;
 
     /* Compute how much memory we need to free. */
-    mem_tofree = mem_used - server.maxmemory;
+    mem_tofree = mem_used - limit;
 
     if (logical) *logical = mem_used;
     if (tofree) *tofree = mem_tofree;
 
     return C_ERR;
+}
+
+/* Check memory against the configured maxmemory. See getMemoryStateForLimit(). */
+int getMaxmemoryState(size_t *total, size_t *logical, size_t *tofree, float *level) {
+    return getMemoryStateForLimit(server.maxmemory, total, logical, tofree, level);
+}
+
+/* Return the limit eviction must enforce: maxmemory, or the lower limit set by
+ * psi.c while the system is under memory pressure. 0 means no limit. */
+static unsigned long long getEvictionLimit(void) {
+    unsigned long long limit = server.maxmemory;
+    unsigned long long psi_limit = psiGetEvictionLimit();
+    if (psi_limit && (!limit || psi_limit < limit)) limit = psi_limit;
+    return limit;
+}
+
+/* Like getMaxmemoryState(), but against getEvictionLimit(). Only eviction uses
+ * the PSI limit, so module and INFO checks keep using the real maxmemory. */
+static int getEvictionState(size_t *total, size_t *logical, size_t *tofree, float *level) {
+    return getMemoryStateForLimit(getEvictionLimit(), total, logical, tofree, level);
 }
 
 /* Return 1 if used memory is more than maxmemory after allocating more memory,
@@ -553,7 +575,7 @@ int performEvictions(void) {
     int result = EVICT_FAIL;
     int blessed_blocked = 0; /* set if eviction gave up because sampling only hit blessed keys */
 
-    if (getMaxmemoryState(&mem_reported,NULL,&mem_tofree,NULL) == C_OK) {
+    if (getEvictionState(&mem_reported,NULL,&mem_tofree,NULL) == C_OK) {
         result = EVICT_OK;
         goto update_metrics;
     }
@@ -765,7 +787,7 @@ int performEvictions(void) {
                  * across the dbAsyncDelete() call, while the thread can
                  * release the memory all the time. */
                 if (server.lazyfree_lazy_eviction) {
-                    if (getMaxmemoryState(NULL,NULL,NULL,NULL) == C_OK) {
+                    if (getEvictionState(NULL,NULL,NULL,NULL) == C_OK) {
                         break;
                     }
                 }
@@ -795,7 +817,7 @@ cant_free:
         latencyStartMonitor(lazyfree_latency);
         while (bioPendingJobsOfType(BIO_LAZY_FREE) &&
               elapsedUs(evictionTimer) < eviction_time_limit_us) {
-            if (getMaxmemoryState(NULL,NULL,NULL,NULL) == C_OK) {
+            if (getEvictionState(NULL,NULL,NULL,NULL) == C_OK) {
                 result = EVICT_OK;
                 break;
             }
@@ -812,8 +834,8 @@ cant_free:
      * reclaim on later commands. Past the factor we still OOM (the hard ceiling). */
     if (result == EVICT_FAIL && blessed_blocked) {
         size_t mem_tofree;
-        if (getMaxmemoryState(NULL, NULL, &mem_tofree, NULL) == C_OK ||
-            mem_tofree <= server.maxmemory / EVICTION_OVERUSE_DIVISOR)
+        if (getEvictionState(NULL, NULL, &mem_tofree, NULL) == C_OK ||
+            mem_tofree <= getEvictionLimit() / EVICTION_OVERUSE_DIVISOR)
             result = EVICT_OK;
     }
 

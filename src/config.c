@@ -17,6 +17,7 @@
 #include "cluster.h"
 #include "connection.h"
 #include "bio.h"
+#include "psi.h"
 
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -307,6 +308,22 @@ dict *configs = NULL; /* Runtime config values */
 static standardConfig *lookupConfig(const sds name) {
     dictEntry *de = dictFind(configs, name);
     return de ? dictGetVal(de) : NULL;
+}
+
+/* Return 1 if the named config was given by the user in a config file or on
+ * the command line, 0 if it still has its built-in default. Used by psi.c. */
+int configIsSetByUser(const char *name) {
+    sds key = sdsnew(name);
+    standardConfig *config = lookupConfig(key);
+    sdsfree(key);
+    return config && config->source != CONFIG_SOURCE_DEFAULT;
+}
+
+/* Return 1 if this is the maxmemory-policy config, which psi.c may set on its
+ * own. Used by CONFIG REWRITE below. */
+static int isPsiPolicyConfig(standardConfig *config) {
+    return config->type == ENUM_CONFIG &&
+           config->data.enumd.config == &server.maxmemory_policy;
 }
 
 
@@ -2072,8 +2089,9 @@ int rewriteConfig(char *path, int force_write) {
             int unchanged = comparison_value && !sdscmp(current_value, comparison_value);
             sdsfree(current_value);
             sdsfree(default_value);
-            /* No persistent change to write. */
-            if (unchanged) continue;
+            /* No persistent change to write. A maxmemory-policy set by the
+             * user is still written, see enumConfigRewrite(). */
+            if (unchanged && !(isPsiPolicyConfig(config) && server.psi_policy_user_set)) continue;
         }
         if (config->interface.rewrite) {
             state->append_after_include = file_value &&
@@ -2341,6 +2359,23 @@ static sds enumConfigGet(standardConfig *config) {
 
 static void enumConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     int val = config->flags & MODULE_CONFIG ? getModuleEnumConfig(config->privdata) : *(config->data.enumd.config);
+    if (isPsiPolicyConfig(config)) {
+        /* A policy chosen by PSI is not written: at the next start it is chosen
+         * again and stays known as PSI's, so disabling PSI still restores
+         * noeviction. A policy set by the user is always written, even
+         * noeviction, so that PSI keeps it after a restart. A forced rewrite
+         * of every option (DEBUG CONFIG-REWRITE-FORCE-ALL) writes it as is. */
+        if (server.psi_policy_auto_set && !state->force_write) {
+            rewriteConfigMarkAsProcessed(state, name);
+            return;
+        }
+        if (server.psi_policy_user_set) {
+            sds names = configEnumGetName(config->data.enumd.enum_value, val, 0);
+            rewriteConfigRewriteLine(state, name, sdscatfmt(sdsempty(), "%s %s", name, names), 1);
+            sdsfree(names);
+            return;
+        }
+    }
     rewriteConfigEnumOption(state, name, val, config);
 }
 
@@ -3423,6 +3458,7 @@ static int updateReplBacklogSize(const char **err) {
 static int updateMaxmemory(const char **err) {
     UNUSED(err);
     moduleUpdateMaxmemorySnapshot();
+    psiNoteMaxmemorySet();
     if (server.maxmemory) {
         size_t used = zmalloc_used_memory()-freeMemoryGetNotCountedMemory();
         if (server.maxmemory < used) {
@@ -4207,6 +4243,7 @@ standardConfig static_configs[] = {
     createBoolConfig("set-proc-title", NULL, IMMUTABLE_CONFIG, server.set_proc_title, 1, NULL, NULL), /* Should setproctitle be used? */
     createBoolConfig("dynamic-hz", NULL, MODIFIABLE_CONFIG, server.dynamic_hz, 1, NULL, NULL), /* Adapt hz to # of clients.*/
     createBoolConfig("lazyfree-lazy-eviction", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_eviction, 0, NULL, NULL),
+    createBoolConfig("psi-memory-evict-on-pressure", NULL, MODIFIABLE_CONFIG, server.psi_evict_on_pressure, 1, NULL, psiApplyEvictOnPressureConfig),
     createBoolConfig("lazyfree-lazy-expire", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_expire, 0, NULL, NULL),
     createBoolConfig("lazyfree-lazy-server-del", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_server_del, 0, NULL, NULL),
     createBoolConfig("lazyfree-lazy-user-del", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_user_del , 0, NULL, NULL),
@@ -4291,7 +4328,7 @@ standardConfig static_configs[] = {
     createEnumConfig("syslog-facility", NULL, IMMUTABLE_CONFIG, syslog_facility_enum, server.syslog_facility, LOG_LOCAL0, NULL, NULL),
     createEnumConfig("repl-diskless-load", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, repl_diskless_load_enum, server.repl_diskless_load, REPL_DISKLESS_LOAD_DISABLED, NULL, NULL),
     createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, loglevel_enum, server.verbosity, LL_NOTICE, NULL, NULL),
-    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, NULL),
+    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, psiApplyMaxmemoryPolicyConfig),
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
@@ -4325,6 +4362,8 @@ standardConfig static_configs[] = {
     createIntConfig("repl-diskless-sync-delay", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.repl_diskless_sync_delay, 5, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("maxmemory-samples", NULL, MODIFIABLE_CONFIG, 1, 64, server.maxmemory_samples, 5, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("maxmemory-eviction-tenacity", NULL, MODIFIABLE_CONFIG, 0, 100, server.maxmemory_eviction_tenacity, 10, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("psi-memory-threshold", NULL, MODIFIABLE_CONFIG, 1, 50, server.psi_memory_threshold, 10, INTEGER_CONFIG, NULL, NULL),
+    createIntConfig("psi-memory-shrink-percent", NULL, MODIFIABLE_CONFIG, 1, 50, server.psi_memory_shrink_percent, 10, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("timeout", NULL, MODIFIABLE_CONFIG, 0, INT_MAX, server.maxidletime, 0, INTEGER_CONFIG, NULL, NULL), /* Default client timeout: infinite */
     createIntConfig("replica-announce-port", "slave-announce-port", MODIFIABLE_CONFIG, 0, 65535, server.slave_announce_port, 0, INTEGER_CONFIG, NULL, NULL),
     createIntConfig("tcp-backlog", NULL, IMMUTABLE_CONFIG, 0, INT_MAX, server.tcp_backlog, 511, INTEGER_CONFIG, NULL, NULL), /* TCP listen backlog. */
