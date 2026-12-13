@@ -319,11 +319,19 @@ int configIsSetByUser(const char *name) {
     return config && config->source != CONFIG_SOURCE_DEFAULT;
 }
 
-/* Return 1 if this is the maxmemory-policy config, which psi.c may set on its
- * own. Used by CONFIG REWRITE below. */
+/* Return 1 if this is the maxmemory-policy config, which psi.c and the cgroup
+ * code may set on their own. Used by CONFIG REWRITE below. */
 static int isPsiPolicyConfig(standardConfig *config) {
     return config->type == ENUM_CONFIG &&
            config->data.enumd.config == &server.maxmemory_policy;
+}
+
+/* Return 1 if this is the maxmemory config, which the cgroup code may set on
+ * its own. Used by CONFIG REWRITE below. */
+static int isMaxmemoryConfig(standardConfig *config) {
+    return config->type == NUMERIC_CONFIG &&
+           config->data.numeric.numeric_type == NUMERIC_TYPE_ULONG_LONG &&
+           config->data.numeric.config.ull == &server.maxmemory;
 }
 
 
@@ -2089,9 +2097,14 @@ int rewriteConfig(char *path, int force_write) {
             int unchanged = comparison_value && !sdscmp(current_value, comparison_value);
             sdsfree(current_value);
             sdsfree(default_value);
-            /* No persistent change to write. A maxmemory-policy set by the
-             * user is still written, see enumConfigRewrite(). */
-            if (unchanged && !(isPsiPolicyConfig(config) && server.psi_policy_user_set)) continue;
+            /* No persistent change to write. Only a maxmemory or
+             * maxmemory-policy the user set to its default value with CONFIG
+             * SET, and that no config file has, is still written, see
+             * numericConfigRewrite() and enumConfigRewrite(). */
+            int user_default = !file_value &&
+                ((isPsiPolicyConfig(config) && server.psi_policy_user_set) ||
+                 (isMaxmemoryConfig(config) && server.psi_maxmemory_user_set));
+            if (unchanged && !user_default) continue;
         }
         if (config->interface.rewrite) {
             state->append_after_include = file_value &&
@@ -2360,12 +2373,15 @@ static sds enumConfigGet(standardConfig *config) {
 static void enumConfigRewrite(standardConfig *config, const char *name, struct rewriteConfigState *state) {
     int val = config->flags & MODULE_CONFIG ? getModuleEnumConfig(config->privdata) : *(config->data.enumd.config);
     if (isPsiPolicyConfig(config)) {
-        /* A policy chosen by PSI is not written: at the next start it is chosen
-         * again and stays known as PSI's, so disabling PSI still restores
-         * noeviction. A policy set by the user is always written, even
-         * noeviction, so that PSI keeps it after a restart. A forced rewrite
-         * of every option (DEBUG CONFIG-REWRITE-FORCE-ALL) writes it as is. */
-        if (server.psi_policy_auto_set && !state->force_write) {
+        /* A policy chosen by PSI or the cgroup code is not written while it
+         * will be chosen again at the next start, which is when maxmemory is
+         * not the user's: it then stays known as automatic, so disabling PSI
+         * still restores noeviction. Otherwise it is written like any value.
+         * A policy set by the user is always written, even noeviction, so
+         * that it is kept after a restart. A forced rewrite of every option
+         * (DEBUG CONFIG-REWRITE-FORCE-ALL) writes it as is. */
+        if ((server.psi_policy_auto_set || server.cgroup_policy_auto_set) &&
+            !server.psi_maxmemory_user_set && !state->force_write) {
             rewriteConfigMarkAsProcessed(state, name);
             return;
         }
@@ -3067,6 +3083,23 @@ static void numericConfigRewrite(standardConfig *config, const char *name, struc
 
     GET_NUMERIC_TYPE(value)
 
+    if (isMaxmemoryConfig(config)) {
+        /* A maxmemory computed from the container limit is not written: at the
+         * next start it is computed again from the limit at that time. A
+         * maxmemory set by the user is always written, even 0, so that it is
+         * kept after a restart. A forced rewrite of every option writes it as is. */
+        if (server.cgroup_auto_maxmemory && !state->force_write) {
+            rewriteConfigMarkAsProcessed(state, name);
+            return;
+        }
+        if (server.psi_maxmemory_user_set) {
+            char buf[64];
+            rewriteConfigFormatMemory(buf, sizeof(buf), value);
+            rewriteConfigRewriteLine(state, name, sdscatprintf(sdsempty(), "%s %s", name, buf), 1);
+            return;
+        }
+    }
+
     if (config->data.numeric.flags & PERCENT_CONFIG && value < 0) {
         rewriteConfigPercentOption(state, name, -value, config->data.numeric.default_value);
     } else if (config->data.numeric.flags & MEMORY_CONFIG) {
@@ -3459,6 +3492,8 @@ static int updateMaxmemory(const char **err) {
     UNUSED(err);
     moduleUpdateMaxmemorySnapshot();
     psiNoteMaxmemorySet();
+    /* From now on maxmemory is the user's: container limit changes keep it. */
+    server.cgroup_auto_maxmemory = 0;
     if (server.maxmemory) {
         size_t used = zmalloc_used_memory()-freeMemoryGetNotCountedMemory();
         if (server.maxmemory < used) {
@@ -3467,6 +3502,13 @@ static int updateMaxmemory(const char **err) {
         startEvictionTimeProc();
     }
     return 1;
+}
+
+/* CONFIG SET apply function of maxmemory-policy: from now on the policy is the
+ * user's, neither PSI nor the cgroup code will change, restore or skip it. */
+static int updateMaxmemoryPolicy(const char **err) {
+    server.cgroup_policy_auto_set = 0;
+    return psiApplyMaxmemoryPolicyConfig(err);
 }
 
 static int updateGoodSlaves(const char **err) {
@@ -4243,7 +4285,7 @@ standardConfig static_configs[] = {
     createBoolConfig("set-proc-title", NULL, IMMUTABLE_CONFIG, server.set_proc_title, 1, NULL, NULL), /* Should setproctitle be used? */
     createBoolConfig("dynamic-hz", NULL, MODIFIABLE_CONFIG, server.dynamic_hz, 1, NULL, NULL), /* Adapt hz to # of clients.*/
     createBoolConfig("lazyfree-lazy-eviction", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_eviction, 0, NULL, NULL),
-    createBoolConfig("psi-memory-evict-on-pressure", NULL, MODIFIABLE_CONFIG, server.psi_evict_on_pressure, 1, NULL, psiApplyEvictOnPressureConfig),
+    createBoolConfig("psi-memory-evict-on-pressure", NULL, MODIFIABLE_CONFIG | VOLATILE_CONFIG, server.psi_evict_on_pressure, 1, NULL, psiApplyEvictOnPressureConfig), /* VOLATILE: "yes" is checked even if unchanged */
     createBoolConfig("lazyfree-lazy-expire", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_expire, 0, NULL, NULL),
     createBoolConfig("lazyfree-lazy-server-del", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_server_del, 0, NULL, NULL),
     createBoolConfig("lazyfree-lazy-user-del", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG, server.lazyfree_lazy_user_del , 0, NULL, NULL),
@@ -4328,7 +4370,7 @@ standardConfig static_configs[] = {
     createEnumConfig("syslog-facility", NULL, IMMUTABLE_CONFIG, syslog_facility_enum, server.syslog_facility, LOG_LOCAL0, NULL, NULL),
     createEnumConfig("repl-diskless-load", NULL, DEBUG_CONFIG | MODIFIABLE_CONFIG | DENY_LOADING_CONFIG, repl_diskless_load_enum, server.repl_diskless_load, REPL_DISKLESS_LOAD_DISABLED, NULL, NULL),
     createEnumConfig("loglevel", NULL, MODIFIABLE_CONFIG, loglevel_enum, server.verbosity, LL_NOTICE, NULL, NULL),
-    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, psiApplyMaxmemoryPolicyConfig),
+    createEnumConfig("maxmemory-policy", NULL, MODIFIABLE_CONFIG | VOLATILE_CONFIG, maxmemory_policy_enum, server.maxmemory_policy, MAXMEMORY_NO_EVICTION, NULL, updateMaxmemoryPolicy), /* VOLATILE: apply even if unchanged, so the value becomes the user's */
     createEnumConfig("appendfsync", NULL, MODIFIABLE_CONFIG, aof_fsync_enum, server.aof_fsync, AOF_FSYNC_EVERYSEC, NULL, updateAppendFsync),
     createEnumConfig("oom-score-adj", NULL, MODIFIABLE_CONFIG, oom_score_adj_enum, server.oom_score_adj, OOM_SCORE_ADJ_NO, NULL, updateOOMScoreAdj),
     createEnumConfig("acl-pubsub-default", NULL, MODIFIABLE_CONFIG, acl_pubsub_default_enum, server.acl_pubsub_default, 0, NULL, NULL),
@@ -4429,7 +4471,7 @@ standardConfig static_configs[] = {
     createLongLongConfig("replica-full-sync-buffer-limit", NULL, MODIFIABLE_CONFIG, 0, LLONG_MAX, server.repl_full_sync_buffer_limit, 0, MEMORY_CONFIG, NULL, NULL), /* Default: Inherits 'client-output-buffer-limit <replica>' */
 
     /* Unsigned Long Long configs */
-    createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory),
+    createULongLongConfig("maxmemory", NULL, MODIFIABLE_CONFIG | VOLATILE_CONFIG, 0, ULLONG_MAX, server.maxmemory, 0, MEMORY_CONFIG, NULL, updateMaxmemory), /* VOLATILE: apply even if unchanged, so the value becomes the user's */
     createULongLongConfig("cluster-link-sendbuf-limit", NULL, MODIFIABLE_CONFIG, 0, ULLONG_MAX, server.cluster_link_msg_queue_limit_bytes, 0, MEMORY_CONFIG, NULL, NULL),
 
     /* Size_t configs */

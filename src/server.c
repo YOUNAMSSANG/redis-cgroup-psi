@@ -1584,29 +1584,46 @@ void updateCgroupLimitAndCheckWarning(int is_startup) {
     unsigned long long new_limit = readCgroupMemoryLimit();
 
     if (new_limit > 0) {
-        if (is_startup && server.maxmemory == 0) {
+        if (is_startup) {
+            /* Show the container limit in INFO even when maxmemory is the user's. */
             server.cgroup_memory_limit = new_limit;
-            server.cgroup_auto_maxmemory = 1;
-            server.maxmemory = (new_limit * (unsigned long long)server.cgroup_limit_ratio) / 100ULL;
-            if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION) {
-                server.maxmemory_policy = MAXMEMORY_ALLKEYS_LRU;
+            /* A maxmemory or maxmemory-policy given by the user (config file or
+             * command line, even "maxmemory 0" or "noeviction") is never changed. */
+            if (server.maxmemory == 0 && !configIsSetByUser("maxmemory")) {
+                server.cgroup_auto_maxmemory = 1;
+                server.maxmemory = (new_limit * (unsigned long long)server.cgroup_limit_ratio) / 100ULL;
+                if (server.maxmemory_policy == MAXMEMORY_NO_EVICTION &&
+                    !configIsSetByUser("maxmemory-policy")) {
+                    server.maxmemory_policy = MAXMEMORY_ALLKEYS_LRU;
+                    server.cgroup_policy_auto_set = 1;
+                }
+                serverLog(LL_WARNING,
+                    "[CGROUP-AUTO] Container memory limit detected (%llu MB). "
+                    "Auto-setting maxmemory to %llu MB (%d%%, policy: %s).",
+                    new_limit / (1024*1024), server.maxmemory / (1024*1024),
+                    server.cgroup_limit_ratio, evictPolicyToString());
             }
-            serverLog(LL_WARNING,
-                "[CGROUP-AUTO] Container memory limit detected (%llu MB). "
-                "Auto-setting maxmemory to %llu MB (%d%%, policy: allkeys-lru).",
-                new_limit / (1024*1024), server.maxmemory / (1024*1024), server.cgroup_limit_ratio);
-        } else if (!is_startup && server.cgroup_auto_maxmemory && new_limit != server.cgroup_memory_limit) {
+        } else if (new_limit != server.cgroup_memory_limit) {
             unsigned long long old_limit = server.cgroup_memory_limit;
             server.cgroup_memory_limit = new_limit;
-            server.maxmemory = (new_limit * (unsigned long long)server.cgroup_limit_ratio) / 100ULL;
             server.cgroup_limit_change_count++;
-            serverLog(LL_WARNING,
-                "[CGROUP-CHANGE] Container memory limit changed (%llu MB -> %llu MB)! "
-                "Adjusted maxmemory to %llu MB (%d%%).",
-                old_limit / (1024*1024), new_limit / (1024*1024),
-                server.maxmemory / (1024*1024), server.cgroup_limit_ratio);
-            if (zmalloc_used_memory() > server.maxmemory) {
-                performEvictions();
+            if (server.cgroup_auto_maxmemory) {
+                server.maxmemory = (new_limit * (unsigned long long)server.cgroup_limit_ratio) / 100ULL;
+                moduleUpdateMaxmemorySnapshot();
+                serverLog(LL_WARNING,
+                    "[CGROUP-CHANGE] Container memory limit changed (%llu MB -> %llu MB)! "
+                    "Adjusted maxmemory to %llu MB (%d%%).",
+                    old_limit / (1024*1024), new_limit / (1024*1024),
+                    server.maxmemory / (1024*1024), server.cgroup_limit_ratio);
+                if (zmalloc_used_memory() > server.maxmemory) {
+                    performEvictions();
+                }
+            } else {
+                serverLog(LL_WARNING,
+                    "[CGROUP-CHANGE] Container memory limit changed (%llu MB -> %llu MB). "
+                    "maxmemory is not automatic and is kept at %llu MB.",
+                    old_limit / (1024*1024), new_limit / (1024*1024),
+                    server.maxmemory / (1024*1024));
             }
         }
     }
@@ -2577,6 +2594,7 @@ void initServerConfig(void) {
     initConfigValues();
     server.cgroup_memory_limit = 0;
     server.cgroup_auto_maxmemory = 0;
+    server.cgroup_policy_auto_set = 0;
     server.cgroup_limit_ratio = 80;
     server.cgroup_limit_change_count = 0;
     server.maxmemory_warn_threshold_perc = 85;
